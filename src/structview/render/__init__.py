@@ -79,6 +79,9 @@ def print_section(console: Console, sec: models.Section) -> None:
     kv.add_column("字段", style="bold")
     kv.add_column("值")
     for f in sec.fields:
+        if f.missing:
+            kv.add_row(f.name, Text("— 未提供", style="dim"))
+            continue
         val = Text(f.value, style="red" if f.error else type_style(f.type))
         if f.error:
             val.append(f"  ⚠ {f.error}", style="dim red")
@@ -98,10 +101,12 @@ def print_warnings(console: Console, warnings: list[str]) -> None:
 
 def show(res: models.ParseResult, filename: str, view: str = "table",
          data: bytes | None = None, extra_lines: list[str] | None = None,
-         no_color: bool = False, raw_mode: bool = False, per_line: int = 10) -> None:
+         no_color: bool = False, raw_mode: bool = False,
+         per_line: int | None = None) -> None:
     console = make_console(no_color)
     print_header(console, filename, res)
     print_notes(console, extra_lines or [])
+    print_notes(console, res.notes)
     if res.header:
         print_section(console, res.header)
 

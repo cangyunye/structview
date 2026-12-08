@@ -2,13 +2,19 @@
 
 spec 顶层键：
   name / match / encoding / format / delimiter / quote / escape /
-  record_len / fields / key_field + layouts（预留）
+  record_len / allow_short / fields / key_field + layouts（预留）
 字段键：name / type / len / fmt / scale / map / encoding（预留） / sample
+
+匹配支持磁盘索引缓存（.structview/spec_index.json）：缓存 match 模式列表，
+新鲜时免去"为拿 match 而全量解析 spec"的成本，仅命中者全量加载；
+spec 文件集合/mtime/size 任一变化自动重建。
 """
 
 from __future__ import annotations
 
 import fnmatch
+import json
+import re
 from dataclasses import dataclass, field as _field
 from pathlib import Path
 
@@ -45,6 +51,7 @@ class Spec:
     quote: str | None = '"'
     escape: str | None = None
     record_len: int | None = None
+    allow_short: bool = False               # fixed：允许记录在字段边界提前结束（尾部字段整段缺失）
     match: list[str] = _field(default_factory=list)
     fields: list[FieldDef] = _field(default_factory=list)
     key_field: str | None = None
@@ -168,6 +175,11 @@ def load_spec(path) -> Spec:
     if spec.record_len is not None and (not isinstance(spec.record_len, int) or spec.record_len <= 0):
         raise SpecError(f"{p}: record_len 必须是正整数（字节）")
 
+    raw_allow_short = doc.get("allow_short", False)
+    if not isinstance(raw_allow_short, bool):
+        raise SpecError(f"{p}: allow_short 必须是 true/false")
+    spec.allow_short = raw_allow_short
+
     if doc.get("delimiter") is not None:
         spec.delimiter = str(doc["delimiter"])
 
@@ -195,6 +207,8 @@ def load_spec(path) -> Spec:
         total = sum(f.length or 0 for f in spec.fields)
         if spec.record_len and spec.record_len != total:
             spec.warnings.append(f"record_len({spec.record_len}) ≠ 字段 len 合计({total})，解析以字段切分为准")
+    if spec.allow_short and fmt != "fixed":
+        spec.warnings.append("allow_short 仅对 fixed 生效，当前格式将忽略该开关")
 
     if doc.get("key_field") or doc.get("layouts"):
         spec.key_field = doc.get("key_field")
@@ -236,24 +250,172 @@ def match_config_overrides(cfg: dict, filename: str, base: Path | None = None):
     return None, None
 
 
-def find_spec(filename: str, search_dirs) -> tuple[Spec | None, list[str]]:
-    """扫描 spec 目录，按各 spec 的 match 模式匹配文件名。"""
-    notes: list[str] = []
-    name = Path(filename).name
+def _spec_files(search_dirs) -> list[Path]:
+    """按匹配优先级列出候选 spec 文件：目录顺序 → 目录内文件名字母序。"""
+    files: list[Path] = []
     for d in search_dirs:
         if not d.is_dir():
             continue
-        files = sorted(list(d.glob("*.yaml")) + list(d.glob("*.yml")))
-        for sp in files:
+        for sp in sorted(list(d.glob("*.yaml")) + list(d.glob("*.yml"))):
             if sp.stem.endswith((".head", ".tail")):
                 continue  # 头/尾 sidecar spec 随主 spec 加载，不参与独立匹配
-            try:
-                spec = load_spec(sp)
-            except SpecError as e:
-                notes.append(str(e))
+            files.append(sp)
+    return files
+
+
+# ---------- spec 索引缓存 ----------
+
+_INDEX_VERSION = 1
+
+
+def spec_index_path(base: Path | None = None) -> Path:
+    """索引缓存路径：与项目配置同目录的 .structview/spec_index.json。"""
+    return (base or Path.cwd()) / ".structview/spec_index.json"
+
+
+def _index_snapshot(search_dirs) -> list[dict]:
+    """候选 spec 文件的当前状态快照，用于判断索引是否新鲜。"""
+    snap: list[dict] = []
+    for sp in _spec_files(search_dirs):
+        try:
+            st = sp.stat()
+        except OSError:
+            continue  # 扫描与 stat 之间被删除
+        snap.append({"path": str(sp), "mtime_ns": st.st_mtime_ns, "size": st.st_size})
+    return snap
+
+
+def _index_build(snap: list[dict]) -> dict:
+    """全量解析快照中的 spec，提取 match 模式（无效 spec 记录错误文本）。"""
+    entries: list[dict] = []
+    for it in snap:
+        try:
+            entries.append({**it, "match": load_spec(it["path"]).match})
+        except SpecError as e:
+            entries.append({**it, "error": str(e)})
+    # buckets：预留给按文件名前缀分桶的路由表，当前规模下线性匹配已足够
+    return {"version": _INDEX_VERSION, "buckets": None, "entries": entries}
+
+
+def _index_load(index_path: Path) -> dict | None:
+    """读取索引；缺失、损坏或版本不符一律视为无索引。"""
+    try:
+        doc = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or doc.get("version") != _INDEX_VERSION:
+        return None
+    entries = doc.get("entries")
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        return None
+    return doc
+
+
+def _index_fresh(doc: dict, snap: list[dict]) -> bool:
+    """索引条目与当前文件快照逐条一致（集合、顺序、mtime、size）才算新鲜。"""
+    entries = doc["entries"]
+    if len(entries) != len(snap):
+        return False
+    return all(
+        (e.get("path"), e.get("mtime_ns"), e.get("size")) == (s["path"], s["mtime_ns"], s["size"])
+        for e, s in zip(entries, snap)
+    )
+
+
+def _index_write(index_path: Path, doc: dict) -> None:
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = index_path.with_name(index_path.name + ".tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(index_path)  # 原子替换，避免并发运行读到半截文件
+
+
+def refresh_spec_index(search_dirs, index_path: Path, force: bool = False) -> tuple[dict, bool]:
+    """取得可用的 spec 索引：新鲜则复用，否则重建并写回。
+
+    返回 (索引文档, 是否复用了磁盘上的索引)。写回失败（只读目录等）不报错，
+    本次仍使用内存中的索引，只是下次运行需要重新构建。
+    """
+    snap = _index_snapshot(search_dirs)
+    if not force:
+        doc = _index_load(index_path)
+        if doc is not None and _index_fresh(doc, snap):
+            return doc, True
+    doc = _index_build(snap)
+    try:
+        _index_write(index_path, doc)
+    except OSError:
+        pass
+    return doc, False
+
+
+def _match_probe(pattern: str) -> str:
+    """把 glob 模式实例化成一个代表性文件名（* → 0000，? → 0）。"""
+    return re.sub(r"\?", "0", re.sub(r"\*+", "0000", pattern))
+
+
+def find_match_conflicts(entries: list[dict]) -> list[tuple[str, str, str, str]]:
+    """启发式找出可能命中同一文件名的 match 模式对。
+
+    返回 [(spec 路径 A, 模式 A, spec 路径 B, 模式 B)]。做法是把一方模式实例化成
+    代表性文件名再用另一方模式去匹配，能发现相同/包含关系的模式；两个模式仅在
+    特定文件名上相交（如 "T1.*" 与 "*.csv"）的情况检测不到。
+    """
+    pats = [(e["path"], p) for e in entries for p in (e.get("match") or [])]
+    conflicts: list[tuple[str, str, str, str]] = []
+    for i, (path_a, pat_a) in enumerate(pats):
+        for path_b, pat_b in pats[i + 1:]:
+            if path_a == path_b:
                 continue
-            for pat in spec.match:
-                if fnmatch.fnmatch(name, pat):
-                    notes.append(f"文件名命中 {sp} 的 match 模式 {pat!r}")
-                    return spec, notes
+            if (fnmatch.fnmatch(_match_probe(pat_a), pat_b)
+                    or fnmatch.fnmatch(_match_probe(pat_b), pat_a)):
+                conflicts.append((path_a, pat_a, path_b, pat_b))
+    return conflicts
+
+
+def _find_spec_scan(name: str, search_dirs) -> tuple[Spec | None, list[str]]:
+    """逐个完整解析 spec 再匹配（无索引）。"""
+    notes: list[str] = []
+    for sp in _spec_files(search_dirs):
+        try:
+            spec = load_spec(sp)
+        except SpecError as e:
+            notes.append(str(e))
+            continue
+        for pat in spec.match:
+            if fnmatch.fnmatch(name, pat):
+                notes.append(f"文件名命中 {sp} 的 match 模式 {pat!r}")
+                return spec, notes
     return None, notes
+
+
+def _find_spec_indexed(name: str, search_dirs, index_path: Path) -> tuple[Spec | None, list[str]]:
+    """用索引里缓存的 match 模式匹配，只全量解析命中的那个 spec。"""
+    notes: list[str] = []
+    doc, _reused = refresh_spec_index(search_dirs, index_path)
+    for e in doc["entries"]:
+        if "error" in e:
+            notes.append(e["error"])
+            continue
+        for pat in e.get("match") or []:
+            if fnmatch.fnmatch(name, pat):
+                try:
+                    spec = load_spec(e["path"])
+                except SpecError as err:
+                    notes.append(str(err))  # 快照之后文件被改坏：按无效 spec 跳过
+                    break
+                notes.append(f"文件名命中 {e['path']} 的 match 模式 {pat!r}")
+                return spec, notes
+    return None, notes
+
+
+def find_spec(filename: str, search_dirs,
+              index_path: Path | None = None) -> tuple[Spec | None, list[str]]:
+    """扫描 spec 目录，按各 spec 的 match 模式匹配文件名（首个命中即返回）。
+
+    index_path 给定时使用磁盘索引缓存：缺失/过期自动重建，新鲜时不再解析全部
+    spec；为 None 时逐个解析，不读写任何缓存文件。两条路径的匹配顺序与结果一致。
+    """
+    name = Path(filename).name
+    if index_path is None:
+        return _find_spec_scan(name, search_dirs)
+    return _find_spec_indexed(name, search_dirs, index_path)

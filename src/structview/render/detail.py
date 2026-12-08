@@ -28,6 +28,8 @@ def _type_desc(f: models.Field) -> str:
 
 def _value_cell(f: models.Field, encoding: str, raw_mode: bool) -> Text:
     """解析值列：值(实际字节数)，按数据类型着色；解析错误标红，--raw 时回退原始串。"""
+    if f.missing:
+        return Text("— 未提供", style="dim")
     shown = f.raw.strip() if raw_mode else f.value
     err_style = "red" if f.error else type_style(f.type)
     val = Text(shown, style=err_style)

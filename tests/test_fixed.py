@@ -42,6 +42,38 @@ def test_fixed_multiline():
     assert res.records[1].index == 2
 
 
+def test_fixed_crlf_lines_no_trailer():
+    data = make_line() + b"\r\n" + make_line() + b"\r\n"
+    res = parse(data, make_spec(), "gbk")
+    assert not res.warnings          # CRLF 是行尾，不算协议数据
+    assert len(res.records) == 2
+
+
+def test_fixed_cr_only_lines():
+    data = make_line() + b"\r" + make_line() + b"\r"
+    res = parse(data, make_spec(), "gbk")
+    assert not res.warnings          # 纯 Mac 行尾也要能切行
+    assert len(res.records) == 2
+
+
+def test_fixed_utf16be_crlf_no_trailer():
+    # UTF-16BE 的 CRLF = 00 0D 00 0A：按单字节 \n 切会把 00 0D 00 留在行尾 → 误报尾料
+    text = "P0000001" + "AB".ljust(7) + "0025000" + "20260101" + "1"
+    spec = Spec(name="u16", fmt="fixed", encoding="utf-16-be", record_len=len(text) * 2, fields=[
+        FieldDef(name="A", length=16),
+        FieldDef(name="B", length=14),
+        FieldDef(name="C", length=14),
+        FieldDef(name="D", length=16),
+        FieldDef(name="E", length=2),
+    ])
+    data = ("\ufeff" + text + "\r\n" + text + "\r\n").encode("utf-16-be")
+    res = parse(data, spec, "utf-16-be")
+    assert not res.warnings
+    assert [f.value for f in res.records[0].fields] == [
+        "P0000001", "AB", "0025000", "20260101", "1",
+    ]
+
+
 def test_fixed_short_line_warns():
     res = parse(make_line()[:-1] + b"\n", make_spec(), "gbk")
     assert any("43B" in w for w in res.warnings)
@@ -52,6 +84,54 @@ def test_fixed_trailing_bytes():
     res = parse(make_line() + b"XY" + b"\n", make_spec(), "gbk")
     assert any("尾料" in w for w in res.warnings)
     assert res.records[0].fields[-1].name == "…尾料"
+
+
+def test_fixed_allow_short_tail_missing():
+    spec = make_spec()
+    spec.allow_short = True
+    short = make_line()[:28]  # PROD_CD + PROD_NM 完整，后 3 个字段整段缺失
+    res = parse(short + b"\n", spec, "gbk")
+    assert not res.warnings
+    r = res.records[0]
+    assert [f.value for f in r.fields[:2]] == ["P0000001", "货币基金"]
+    assert all(f.missing for f in r.fields[2:])
+    assert r.fields[2].raw == "" and r.fields[2].length == 7  # 仍保留协议长度
+    assert any("1 条记录短于协议长度" in n for n in res.notes)
+
+
+def test_fixed_allow_short_last_field_missing():
+    spec = make_spec()
+    spec.allow_short = True
+    res = parse(make_line()[:-1] + b"\n", spec, "gbk")  # 43B，恰好在 ST 前结束
+    assert not res.warnings
+    assert res.records[0].fields[-1].missing
+
+
+def test_fixed_allow_short_mid_field_still_warns():
+    spec = make_spec()
+    spec.allow_short = True
+    res = parse(make_line()[:30] + b"\n", spec, "gbk")  # 截断在 RATE 中间
+    assert any("字段 RATE 不足" in w for w in res.warnings)
+    assert any("record_len" in w for w in res.warnings)
+    assert not res.records[0].fields[0].missing
+
+
+def test_fixed_allow_short_overlong_still_warns():
+    spec = make_spec()
+    spec.allow_short = True
+    res = parse(make_line() + b"XY\n", spec, "gbk")
+    assert any("尾料" in w for w in res.warnings)
+
+
+def test_fixed_allow_short_header_missing():
+    spec = make_section_spec()
+    spec.allow_short = True
+    data = b"H\n" + make_line() + b"\n" + b"MD5X\n"  # 头只保留了第一个字段
+    res = parse(data, spec, "gbk")
+    assert res.header.fields[0].value == "H"
+    assert res.header.fields[1].missing
+    assert not any("总笔数" in w for w in res.warnings)
+    assert any("文件头短于声明长度" in n for n in res.notes)
 
 
 def test_fixed_requires_spec():

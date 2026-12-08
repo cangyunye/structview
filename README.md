@@ -22,6 +22,16 @@ python3 -m venv .venv --copies   # 外置卷/不支持符号链接的文件系�
 
 > **命令名冲突**：`sv` 与 runit 服务管理命令同名——Void Linux 出厂自带，Debian/Ubuntu 的 `runit` 包、Alpine/Arch 的可选包也提供 `/usr/bin/sv`；Windows 与 macOS 默认无冲突。venv（`.venv/bin`）和 pipx（`~/.local/bin`）的安装路径排在 PATH 前面，交互终端里本工具优先；若 `command -v sv` 指向 `/usr/bin/sv`（runit 版）或在 cron/sudo 等受限环境运行，改用 `python -m structview`。
 
+## Go 精简版（独立仓库）
+
+Go 单二进制实现已迁移到独立仓库 [cangyunye/structview-go](https://github.com/cangyunye/structview-go)：Cobra CLI、yaml.v3 读取 `.structview/config.yaml`、stdlib time 处理日期、Charm/lipgloss v2 表格。保留定长/分隔符解析、sidecar、编码探测、table/detail/hex 与宽表分段；暂不包含 JSON、`gen`、`spec infer` 和索引缓存。Linux amd64 静态二进制约 6 MB。
+
+```bash
+go install github.com/cangyunye/structview-go/cmd/sv@latest
+```
+
+详见 [structview-go README](https://github.com/cangyunye/structview-go#readme)。
+
 ## 快速上手
 
 ```bash
@@ -44,7 +54,11 @@ sv spec infer unknown.dat                   # 从数据反推草稿 spec
 3. spec 自带 `match` 文件名模式（扫描 `specs_dir`，默认 `specs/`）
 4. 内容启发式（JSON → 定长 → 分隔符 → 兜底表格）
 
-编码：spec 声明（`encoding: gbk` 等）优先，CLI `-e` 可强制覆盖；auto 链为 BOM → utf-8 → gb18030 → latin-1。行尾自动识别 DOS(CRLF)/Unix(LF)/Mac(CR)/混用：`read` 头部标注、`detect` 详报，混用告警。宽表自动按字段分段打印（`--per-line N`，缺省 10，0=不分段），续段标题标明字段范围与记录对应关系。
+第 3 步走磁盘索引缓存 `.structview/spec_index.json`：缓存各 spec 的 match 模式，spec 文件集合/mtime/size 任一变化自动重建，命中前不再逐个解析全部 spec（协议到 500+ 时 `sv read` 启动从数百毫秒降到毫秒级）。`sv init` 预构建索引并输出摘要——有效/无效 spec 清单、未声明 match 的 spec、match 模式冲突警告（`--force` 跳过新鲜度检查强制重建）。索引是缓存文件，可随时删除，建议加入 `.gitignore`。
+
+编码：spec 声明（`encoding: gbk` 等）优先，CLI `-e` 可强制覆盖；auto 链为 BOM → utf-8 → gb18030 → latin-1。行尾自动识别 DOS(CRLF)/Unix(LF)/Mac(CR)/混用：`read` 头部标注、`detect` 详报，混用告警；行尾不计入字段字节（UTF-16/32 的多字节行尾按编码切分，不产生"尾料"）。宽表按终端宽度自动估算每行字段数并分段打印（`--per-line N` 固定、`0` 不分段），续段标题标明字段范围与记录对应关系。
+
+定长协议若尾部可选字段允许整段缺失（如 5G 话单末尾的会话标识），在 spec 里加 `allow_short: true`：缺失字段按"未提供"展示（table `—`、detail `— 未提供`），不再逐字段告警；`record_len` 与字段 `len` 仍按完整协议写，中途截断和尾料仍会告警。
 
 ## spec 编写
 

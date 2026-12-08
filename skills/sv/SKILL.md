@@ -19,7 +19,7 @@ sv read <file>                # 主力：自动识别协议+编码并美化打�
   -d, --delimiter '|'         # 强制分隔符（配合 delimited）
   -e, --encoding gbk|utf-8|gb18030|auto    # 强制编码，覆盖 spec 声明
   -t, --view table|detail|hex # 输出形态，默认 table；detail 看解析值/类型/字节偏移对照
-  --per-line N                # table 每行最多字段数，超出按字段分段打印（0=不分段，缺省 10）
+  --per-line N                # table 每行字段数：缺省按终端宽度自动估算；0=不分段；N=固定每段 N 个
   --raw                       # 不做类型格式化，显示原始值
   --no-color                  # 强制无色输出（也可用 NO_COLOR/FORCE_COLOR 环境变量控制）
   -r, --records 1-5           # 只看指定记录
@@ -54,7 +54,9 @@ sv spec infer <datafile>      # 从数据文件反推草稿 spec（字段名是 
 3. spec 自带 `match` 模式：扫描 `specs_dir`（默认 `specs/`、`.structview/specs/`），文件名命中即用
 4. 内容启发式：整体/逐行/内嵌 JSON → 行字节长一致→定长 → 分隔符频率一致（`| \t ; , ^ ~`）→ 兜底表格
 
-行尾风格自动识别：DOS(CRLF)/Unix(LF)/Mac(CR)/混用/无换行。`sv detect` 详报（含出现次数），`sv read` 头部暗淡标注（如 `· DOS(CRLF)`）；混用行尾会追加 ⚠ 告警（对账文件通常要求统一行尾）。解析不受影响（`\r` 自动去除）。
+第 3 步走磁盘索引缓存 `.structview/spec_index.json`：自动构建、spec 变化自动失效重建，命中前免逐个解析全部 spec（spec 数量大时启动不变慢）。`sv init` 预构建并输出摘要（无效 spec、未声明 match、match 冲突警告，`--force` 强制重建）；缓存可随时删除，建议加入 `.gitignore`。
+
+行尾风格自动识别：DOS(CRLF)/Unix(LF)/Mac(CR)/混用/无换行。`sv detect` 详报（含出现次数），`sv read` 头部暗淡标注（如 `· DOS(CRLF)`）；混用行尾会追加 ⚠ 告警（对账文件通常要求统一行尾）。解析不受影响：`\r\n`/`\r`/`\n` 都按行尾切分、不计入字段字节（UTF-16/32 的多字节行尾同样处理）；若仍出现"尾料"，说明行内确有协议未声明的字节。
 
 ## spec 编写规范
 
@@ -72,6 +74,7 @@ spec 是 YAML 文件，协议变更 = 改 spec，改完立即生效（零编译�
 | quote | 否 | 引号字符，缺省 `"`；设为 null 关闭引号规则 |
 | escape | 否 | 转义字符 |
 | record_len | fixed 可选 | 每行记录字节数；缺省按字段 len 合计，不一致会告警 |
+| allow_short | fixed 可选 | `true` 时允许记录在字段边界提前结束（尾部字段整段缺失），缺失字段按“未提供”展示；缺省 false，中途截断/尾料仍告警 |
 | fields | fixed/delimited 必填 | 字段列表 |
 
 ### 字段键
@@ -86,6 +89,15 @@ spec 是 YAML 文件，协议变更 = 改 spec，改完立即生效（零编译�
 | map | enum 的取值映射，**键加引号**：`{"00": 成功}`（不加引号 YAML 会把 00 解析成整数 0） |
 | encoding | 字段级编码覆盖（混编码文件预留） |
 | sample | gen 用的取值池：`sample: [A001, A002, A003]` |
+
+### 尾部字段整段缺失（allow_short）
+
+部分 CDR/话单协议末尾的可选字段可能整段不落盘（不是空格填充，而是记录提前结束）。在 spec 里加 `allow_short: true`：
+
+- 记录恰好在某个字段边界结束 → 其后的字段标为“未提供”：table 显示 `—`，detail 显示 `— 未提供`，不再逐字段报“不足”；
+- `record_len` 与各字段 `len` 仍按完整协议写，不需要改小；
+- 行在字段中间结束（真实截断）或行尾多出字节，仍然告警；
+- 输出一条汇总提示“N 条记录短于协议长度”，不逐记录刷屏。
 
 ### 完整示例
 
@@ -189,12 +201,14 @@ sv spec infer T1.111.2020.csv > specs/t1-111-draft.yaml
 5. **解析真实文件**：`sv read 实际文件`（按 match 自动匹配）；字段对不齐时用 `-t detail` 看类型、字节偏移 `[start,end)` 与解析值+实际字节数，对照协议文档修 spec
 6. 协议变更时：只改 spec 的 `fields`，无需动任何代码
 
+> 协议多了以后：`sv init` 一次性体检——无效 spec、漏写 match、match 模式互相冲突都会列出。
+
 ## 何时用强制参数
 
 | 场景 | 用法 |
 |---|---|
 | 文件名与 spec 的 match 冲突 | `sv read f -p 正确的spec.yaml` |
-| 字段太多表格被挤压看不清 | 缺省 `--per-line 10` 自动按字段分段，续段标题「接上 · 字段 11-20/24（# 同上）」表明仍属同一批记录；`--per-line 0` 恢复单表 |
+| 字段太多表格被挤压看不清 | 缺省按终端宽度自动估算每行字段数并分段，续段标题「接上 · 字段 11-20/24（# 同上）」表明仍属同一批记录；`--per-line N` 固定每段字段数，`--per-line 0` 恢复单表 |
 | spec 声明的编码不对/想试其它编码 | `-e gbk` / `-e utf-8` / `-e auto` |
 | 没写 spec，只想快速看分隔符文件 | `sv read f -f delimited -d '|'` |
 | 怀疑识别结果 | 先 `sv detect f` 看诊断 |

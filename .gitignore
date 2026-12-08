@@ -5,3 +5,4 @@ __pycache__/
 build/
 dist/
 .zcode/
+.structview/spec_index.json

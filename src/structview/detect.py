@@ -26,12 +26,50 @@ class Detection:
     notes: list[str] = _field(default_factory=list)
 
 
-def split_lines(data: bytes) -> list[bytes]:
-    """按 \\n 切行，去掉行尾 \\r 与结尾空行。"""
-    lines = data.split(b"\n")
+_WIDE_CODECS = ("utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be")
+
+
+def resolve_wide_encoding(encoding: str | None, data: bytes = b"") -> str | None:
+    """UTF-16/32 的换行符占多字节，需要按编码切行；其它编码返回 None。
+
+    通用的 utf-16/utf-32 编码按 BOM 选择端序，避免逐行 encode 时每行都写 BOM。
+    """
+    if not encoding:
+        return None
+    enc = encoding.strip().lower().replace("_", "-")
+    if enc == "utf-16":
+        enc = "utf-16-be" if data.startswith(b"\xfe\xff") else "utf-16-le"
+    elif enc == "utf-32":
+        enc = "utf-32-be" if data.startswith(b"\x00\x00\xfe\xff") else "utf-32-le"
+    return enc if enc in _WIDE_CODECS else None
+
+
+def _split_text(text: str) -> list[str]:
+    """按 CRLF / LF / CR 切分文本并去掉末尾空串（不额外吃 \\v、\\f 等字符）。"""
+    parts = re.split(r"\r\n|\n|\r", text)
+    if parts and parts[-1] == "":
+        parts.pop()
+    return parts
+
+
+def split_lines(data: bytes, encoding: str | None = None) -> list[bytes]:
+    """按 CRLF / LF / CR 切行，去掉行尾符与结尾空行。
+
+    宽字符编码（UTF-16/32）的换行符占 2/4 字节（如 BE 的 CRLF = 00 0D 00 0A），
+    按单字节 \\n 切分会把 00 0D 等字节残留留在行尾，被定长解析误判成“尾料”。
+    这类编码先解码成文本切行，再按同一编码还原为字节，字段按字节切分不变。
+    """
+    from .enc import strip_bom
+
+    wide = resolve_wide_encoding(encoding, data)
+    data = strip_bom(data)
+    if wide:
+        text = data.decode(wide, errors="replace")
+        return [ln.encode(wide, errors="replace") for ln in _split_text(text)]
+    lines = re.split(rb"\r\n|\n|\r", data)
     if lines and lines[-1] == b"":
         lines.pop()
-    return [ln[:-1] if ln.endswith(b"\r") else ln for ln in lines]
+    return lines
 
 
 def scan_delimiter(lines: list[str]) -> tuple[str | None, str | None]:
@@ -46,11 +84,22 @@ def scan_delimiter(lines: list[str]) -> tuple[str | None, str | None]:
     return None, None
 
 
-def detect_line_ending(data: bytes) -> tuple[str, str]:
-    """识别行尾风格，返回 (代号, 说明)：dos(CRLF) / unix(LF) / mac(CR) / mixed / none。"""
-    crlf = data.count(b"\r\n")
-    lf = data.count(b"\n") - crlf
-    cr = data.count(b"\r") - crlf
+def detect_line_ending(data: bytes, encoding: str | None = None) -> tuple[str, str]:
+    """识别行尾风格，返回 (代号, 说明)：dos(CRLF) / unix(LF) / mac(CR) / mixed / none。
+
+    UTF-16/32 的换行符是多字节序列，按字节统计会漏判；这类编码先解码再统计。
+    """
+    wide = resolve_wide_encoding(encoding, data)
+    if wide:
+        from .enc import strip_bom
+        text = strip_bom(data).decode(wide, errors="replace")
+        crlf = text.count("\r\n")
+        lf = text.count("\n") - crlf
+        cr = text.count("\r") - crlf
+    else:
+        crlf = data.count(b"\r\n")
+        lf = data.count(b"\n") - crlf
+        cr = data.count(b"\r") - crlf
     kinds = [k for k, c in (("dos", crlf), ("unix", lf), ("mac", cr)) if c > 0]
     if not kinds:
         return "none", "无换行"
@@ -66,10 +115,10 @@ def detect(data: bytes) -> Detection:
 
     det = Detection()
     det.encoding, det.encoding_notes = detect_encoding(data)
-    raw_lines = split_lines(data)
+    raw_lines = split_lines(data, det.encoding)
     det.line_lens = [len(ln) for ln in raw_lines]
     det.line_count = sum(1 for ln in raw_lines if ln.strip())
-    det.line_ending, det.line_ending_desc = detect_line_ending(data)
+    det.line_ending, det.line_ending_desc = detect_line_ending(data, det.encoding)
     text, _ = decode_text(data, det.encoding)
     lines = text.splitlines()
 

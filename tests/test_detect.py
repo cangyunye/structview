@@ -1,4 +1,4 @@
-from structview.detect import detect, detect_line_ending, guess_field_type, scan_delimiter
+from structview.detect import detect, detect_line_ending, guess_field_type, scan_delimiter, split_lines
 
 
 def test_fixed_uniform_line_lengths():
@@ -90,3 +90,30 @@ def test_detect_reports_line_ending():
     det = detect(b"A" * 10 + b"\r\n" + b"B" * 10 + b"\r\n")
     assert det.line_ending == "dos"
     assert "DOS" in det.line_ending_desc
+
+
+def test_split_lines_styles():
+    assert split_lines(b"a\r\nb\r\n") == [b"a", b"b"]
+    assert split_lines(b"a\nb\n") == [b"a", b"b"]
+    assert split_lines(b"a\rb\r") == [b"a", b"b"]  # 纯 Mac 行尾（无 \n）
+    assert split_lines(b"a\r\nb\n") == [b"a", b"b"]  # 混用行尾
+
+
+def test_split_lines_wide_encoding():
+    # UTF-16BE 的 CRLF = 00 0D 00 0A，不能按单字节 \n 切
+    data = ("\ufeff甲\r\n乙\r\n").encode("utf-16-be")
+    assert split_lines(data, "utf-16-be") == [
+        "甲".encode("utf-16-be"), "乙".encode("utf-16-be"),
+    ]
+
+
+def test_line_ending_wide_encoding():
+    data = ("a\r\nb\r\n").encode("utf-16-be")
+    assert detect_line_ending(data, "utf-16-be")[0] == "dos"
+
+
+def test_detect_wide_fixed_lines():
+    data = ("\ufeff" + "A" * 10 + "\r\n" + "B" * 10 + "\r\n").encode("utf-16-be")
+    det = detect(data)
+    assert det.fmt == "fixed"          # 行长按编码切分后一致（20B）
+    assert det.line_ending == "dos"    # 宽编码行尾不能按字节误判为 unix

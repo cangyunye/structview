@@ -1,3 +1,5 @@
+import json
+
 import pytest
 import yaml
 
@@ -74,6 +76,36 @@ def test_detail_fixed_view(tmp_path, capsys):
     assert "P1(2)" in out and "0.25000(7)" in out and "正常(1)" in out
 
 
+def test_detail_allow_short_shows_missing(tmp_path, capsys):
+    f = tmp_path / "a.txt"
+    f.write_bytes("P1".ljust(8).encode("gbk") + b"\n")  # 只有 CODE 8B
+    spec = write_spec(tmp_path / "s.yaml", dict(FIXED_DOC, allow_short=True))
+    rc = main(["read", str(f), "-p", str(spec), "-t", "detail", "--no-color"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "— 未提供" in out              # 缺失字段与“存在但为空”区分
+    assert "(0)" not in out
+    assert "不足" not in out              # 不再逐字段告警
+    assert "短于协议长度" in out          # 一条汇总提示
+
+
+def test_table_allow_short_shows_missing(tmp_path, capsys):
+    f = tmp_path / "a.txt"
+    f.write_bytes("P1".ljust(8).encode("gbk") + b"\n")
+    spec = write_spec(tmp_path / "s.yaml", dict(FIXED_DOC, allow_short=True))
+    rc = main(["read", str(f), "-p", str(spec), "--no-color"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "—" in out and "不足" not in out
+
+
+def test_spec_check_reports_allow_short(tmp_path, capsys):
+    spec = write_spec(tmp_path / "s.yaml", dict(FIXED_DOC, allow_short=True))
+    rc = main(["spec", "check", str(spec), "--no-color"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "allow_short=true" in out
+
+
 def test_detail_delimited_no_offset(tmp_path, capsys):
     f = tmp_path / "a.csv"
     f.write_bytes("A|20260101|10050\n".encode("gbk"))
@@ -107,7 +139,8 @@ def test_color_env_control(tmp_path, capsys, monkeypatch):
     assert "\x1b[" not in capsys.readouterr().out      # NO_COLOR 优先于 FORCE_COLOR
 
 
-def test_read_fixed_without_spec_errors(tmp_path, capsys):
+def test_read_fixed_without_spec_errors(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # 隔离 cwd，避免扫描/写入仓库 specs 与索引缓存
     f = tmp_path / "a.txt"
     f.write_bytes(b"12345678\n")
     rc = main(["read", str(f), "-f", "fixed"])
@@ -241,13 +274,22 @@ def write_wide(tmp_path):
     return spec, f
 
 
-def test_table_per_line_default_chunks(tmp_path, capsys):
+def test_table_per_line_auto_fits_terminal(tmp_path, capsys):
     spec, f = write_wide(tmp_path)
     rc = main(["read", str(f), "-p", str(spec), "--no-color"])
     out = capsys.readouterr().out
     assert rc == 0
-    assert "接上 · 字段 11-12/12" in out      # 缺省每行 10 字段，余 2 个分段
-    assert "│ col1 " in out and "│ col11" in out  # 两段列头各自正确，# 序号对应同一批记录
+    assert "接上" not in out                  # 缺省按终端宽度估算：200 列下 12 字段全放得下
+    assert "col12" in out
+
+
+def test_table_per_line_auto_narrow_terminal(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "40")
+    spec, f = write_wide(tmp_path)
+    rc = main(["read", str(f), "-p", str(spec), "--no-color"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert any("接上 · 字段" in ln for ln in out.splitlines())  # 窄终端自动分段
     assert "v12" in out
 
 
@@ -267,3 +309,62 @@ def test_table_per_line_custom(tmp_path, capsys):
     assert rc == 0
     assert "接上 · 字段 5-8/12" in out
     assert "接上 · 字段 9-12/12" in out
+
+
+# ---------- sv init 索引缓存 / 自动匹配端到端 ----------
+
+
+def test_init_builds_index(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "specs").mkdir()
+    write_spec(tmp_path / "specs" / "t1.yaml", {**DELIM_DOC, "match": ["T1.111.*.csv"]})
+    rc = main(["init", "--no-color"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "索引已构建" in out and "1 个有效" in out and "1 条 match 模式" in out
+    idx = tmp_path / ".structview" / "spec_index.json"
+    assert idx.is_file()
+    doc = json.loads(idx.read_text(encoding="utf-8"))
+    assert doc["entries"][0]["match"] == ["T1.111.*.csv"]
+    # 再次运行复用，--force 重建
+    rc = main(["init", "--no-color"])
+    assert rc == 0 and "已是最新" in capsys.readouterr().out
+    rc = main(["init", "--no-color", "--force"])
+    assert rc == 0 and "已是最新" not in capsys.readouterr().out
+
+
+def test_init_reports_conflict_and_invalid(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "specs"
+    d.mkdir()
+    write_spec(d / "a.yaml", {**DELIM_DOC, "name": "A", "match": ["T1.*"]})
+    write_spec(d / "b.yaml", {**DELIM_DOC, "name": "B", "match": ["T1.111.*.csv"]})
+    (d / "bad.yaml").write_text("format: nope\n", encoding="utf-8")
+    rc = main(["init", "--no-color"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "match 冲突" in out and "T1.*" in out and "T1.111.*.csv" in out
+    assert "1 个无效" in out and "bad.yaml" in out
+
+
+def test_init_no_match_warning(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "specs").mkdir()
+    write_spec(tmp_path / "specs" / "x.yaml", DELIM_DOC)  # 无 match 键
+    rc = main(["init", "--no-color"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "未声明 match" in out
+
+
+def test_read_without_proto_uses_match(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    f = tmp_path / "T1.111.2020.csv"
+    f.write_bytes("A|20260101|10050\n".encode("gbk"))
+    (tmp_path / "specs").mkdir()
+    write_spec(tmp_path / "specs" / "t1.yaml", {**DELIM_DOC, "match": ["T1.111.*.csv"]})
+    rc = main(["read", str(f), "--no-color"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "100.50" in out
+    assert "spec match" in out  # spec 来源标注：自动匹配命中
+    assert (tmp_path / ".structview" / "spec_index.json").is_file()  # 匹配时自动建索引

@@ -1,6 +1,6 @@
 """sv 命令行入口。
 
-子命令：read / detect / gen / spec(check|infer)。
+子命令：read / detect / init / gen / spec(check|infer)。
 """
 
 from __future__ import annotations
@@ -23,10 +23,13 @@ from .gen import generate, resolve_gen_encoding
 from .render import make_console, show
 from .spec import (
     SpecError,
+    find_match_conflicts,
     find_spec,
     load_config,
     load_spec,
     match_config_overrides,
+    refresh_spec_index,
+    spec_index_path,
     spec_search_dirs,
 )
 
@@ -51,7 +54,7 @@ def _resolve_spec(args) -> tuple[object | None, str | None]:
     spec, src = match_config_overrides(cfg, args.file)
     if spec:
         return spec, src
-    spec, _notes = find_spec(args.file, spec_search_dirs(cfg))
+    spec, _notes = find_spec(args.file, spec_search_dirs(cfg), index_path=spec_index_path())
     if spec:
         return spec, f"spec match: {spec.path}"
     return None, None
@@ -84,7 +87,7 @@ def cmd_read(args) -> int:
     res = decoder(data, spec, enc, delimiter=delimiter, raw_mode=args.raw)
     if generic:
         res.fmt = "generic"
-    res.line_ending, _ = detect_line_ending(data)
+    res.line_ending, _ = detect_line_ending(data, res.encoding)
     if res.line_ending == "mixed":
         res.warnings.append("行尾混用 CRLF/LF/CR（对账文件通常要求统一行尾），已按各自行尾正常切分")
 
@@ -107,12 +110,7 @@ def cmd_read(args) -> int:
 def cmd_detect(args) -> int:
     data = _read_input(args.file)
     det = detect_content(data)
-    cfg = load_config()
-    spec, src = match_config_overrides(cfg, args.file)
-    if not spec:
-        spec, _notes = find_spec(args.file, spec_search_dirs(cfg))
-        if spec:
-            src = f"spec match: {spec.path}"
+    spec, src = _resolve_spec(args)
     c = make_console(args.no_color)
     name = "stdin" if args.file == "-" else Path(args.file).name
     t = Text(name, style="bold")
@@ -153,6 +151,40 @@ def cmd_detect(args) -> int:
     else:
         cmd = f"sv read {fname}   # 兜底表格；或用 -f/-d/-e 强制解析"
     c.print(Text(f"  建议: {cmd}", style="green"))
+    return 0
+
+
+def cmd_init(args) -> int:
+    """构建/刷新 spec 索引缓存，并输出协议清单与 match 健康检查摘要。"""
+    cfg = load_config()
+    dirs = spec_search_dirs(cfg)
+    idx = spec_index_path()
+    doc, reused = refresh_spec_index(dirs, idx, force=args.force)
+    entries = doc.get("entries") or []
+    valid = [e for e in entries if "match" in e]
+    invalid = [e for e in entries if "error" in e]
+    no_match = [e for e in valid if not e.get("match")]
+    n_pat = sum(len(e.get("match") or []) for e in valid)
+
+    c = make_console(args.no_color)
+    c.print(f"{'✓ 索引已是最新' if reused else '✓ 索引已构建'}：{idx}", style="green")
+    c.print(f"  扫描目录: {', '.join(str(d) for d in dirs) or '—'}")
+    summary = f"  协议 spec: {len(valid)} 个有效（{n_pat} 条 match 模式）"
+    if invalid:
+        summary += f"，{len(invalid)} 个无效"
+    c.print(summary)
+    for e in invalid:
+        c.print(Text(f"  ✗ {e['error']}", style="red"))
+    for e in no_match:
+        c.print(Text(f"  ⚠ {e['path']} 未声明 match，不参与自动匹配", style="yellow"))
+    conflicts = find_match_conflicts(entries)
+    for pa, fa, pb, fb in conflicts:
+        c.print(Text(
+            f"  ⚠ match 冲突: {pa} {fa!r} ↔ {pb} {fb!r}"
+            f"（同一文件名可能命中多个，按目录顺序取先者）", style="yellow"))
+    if not invalid and not no_match and not conflicts:
+        c.print("  无无效 spec、无 match 冲突", style="dim")
+    c.print(Text("  索引为缓存文件，可随时删除；spec 变化会在下次匹配时自动重建", style="dim"))
     return 0
 
 
@@ -216,6 +248,8 @@ def cmd_spec_check(args) -> int:
         info += f"  delimiter={spec.delimiter!r}"
     if spec.record_len:
         info += f"  record_len={spec.record_len}B"
+    if spec.allow_short:
+        info += "  allow_short=true"
     c.print(info)
     c.print(_fields_table(spec.fields))
     for title, fields, name in (("文件头", spec.header_fields, spec.header_name),
@@ -323,8 +357,8 @@ def build_parser() -> argparse.ArgumentParser:
     rd.add_argument("-t", "--view", choices=["table", "detail", "hex"], default="table",
                     help="输出形态（缺省 table）")
     rd.add_argument("--raw", action="store_true", help="显示原始值，不做类型格式化")
-    rd.add_argument("--per-line", type=int, default=10, metavar="N",
-                    help="table 视图每行最多字段数，超出按字段分段打印（0=不分段，缺省 10）")
+    rd.add_argument("--per-line", type=int, default=None, metavar="N",
+                    help="table 视图每行字段数（缺省按终端宽度自动估算；0=不分段；N=固定每段 N 个）")
     rd.add_argument("-r", "--records", type=_parse_range, metavar="1-5",
                     help="只看指定记录")
     rd.add_argument("--no-color", action="store_true")
@@ -334,6 +368,11 @@ def build_parser() -> argparse.ArgumentParser:
     dt.add_argument("file", help="文件路径，或 - 读 stdin")
     dt.add_argument("--no-color", action="store_true")
     dt.set_defaults(func=cmd_detect)
+
+    it = sub.add_parser("init", help="构建/刷新 spec 索引缓存并检查 match 冲突")
+    it.add_argument("--force", action="store_true", help="跳过新鲜度检查，强制全量重建")
+    it.add_argument("--no-color", action="store_true")
+    it.set_defaults(func=cmd_init)
 
     gn = sub.add_parser("gen", help="按协议 spec 反向生成数据文件")
     gn.add_argument("--spec", required=True, help="协议 spec YAML")

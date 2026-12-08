@@ -18,6 +18,7 @@ class Field:
     offset: int | None = None  # 定长模式：起始字节偏移
     length: int | None = None  # 定长模式：字节长度
     scale: int | None = None   # dec：隐含小数位数
+    missing: bool = False      # 定长：记录在该字段边界前结束，字段整段缺失（allow_short）
 
 
 @dataclass

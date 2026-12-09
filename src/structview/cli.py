@@ -61,6 +61,17 @@ def _resolve_spec(args) -> tuple[object | None, str | None]:
 
 
 def cmd_read(args) -> int:
+    if args.page_size is not None and args.page_size < 0:
+        print("✗ --page-size 不能为负（0=不分页）", file=sys.stderr)
+        return 1
+    if args.page is not None:
+        if not args.page_size:
+            print("✗ --page 需配合 --page-size N 使用", file=sys.stderr)
+            return 1
+        if args.page < 1:
+            print("✗ --page 从 1 开始", file=sys.stderr)
+            return 1
+
     data = _read_input(args.file)
     spec, spec_src = _resolve_spec(args)
     enc, enc_notes = resolve_encoding(spec.encoding if spec else None, args.encoding, data)
@@ -101,9 +112,17 @@ def cmd_read(args) -> int:
     if args.records:
         res.records = [r for r in res.records if r.index in args.records]
 
+    if args.page is not None:
+        pages = (len(res.records) + args.page_size - 1) // args.page_size
+        if pages and args.page > pages:
+            print(f"✗ 第 {args.page} 页不存在：共 {pages} 页（每页 {args.page_size} 条）",
+                  file=sys.stderr)
+            return 1
+
     show(res, "stdin" if args.file == "-" else Path(args.file).name,
          view=args.view, data=data, extra_lines=extra,
-         no_color=args.no_color, raw_mode=args.raw, per_line=args.per_line)
+         no_color=args.no_color, raw_mode=args.raw, per_line=args.per_line,
+         page_size=args.page_size, page=args.page)
     return 0
 
 
@@ -359,6 +378,10 @@ def build_parser() -> argparse.ArgumentParser:
     rd.add_argument("--raw", action="store_true", help="显示原始值，不做类型格式化")
     rd.add_argument("--per-line", type=int, default=None, metavar="N",
                     help="table 视图每行字段数（缺省按终端宽度自动估算；0=不分段；N=固定每段 N 个）")
+    rd.add_argument("--page-size", type=int, default=None, metavar="N",
+                    help="table 视图每页记录数（终端交互缺省按窗口高度自动分页；0=不分页；管道缺省不分页）")
+    rd.add_argument("--page", type=int, default=None, metavar="K",
+                    help="只输出第 K 页（从 1 开始，需配合 --page-size）")
     rd.add_argument("-r", "--records", type=_parse_range, metavar="1-5",
                     help="只看指定记录")
     rd.add_argument("--no-color", action="store_true")

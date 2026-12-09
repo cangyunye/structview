@@ -311,6 +311,59 @@ def test_table_per_line_custom(tmp_path, capsys):
     assert "接上 · 字段 9-12/12" in out
 
 
+def write_rows(tmp_path, n=5):
+    spec = write_spec(tmp_path / "s.yaml", DELIM_DOC)
+    f = tmp_path / "a.csv"
+    rows = [f"M{i}|2026010{i}|{i}00" for i in range(1, n + 1)]
+    f.write_bytes("\n".join(rows).encode("gbk") + b"\n")
+    return spec, f
+
+
+def test_table_page_slice(tmp_path, capsys):
+    spec, f = write_rows(tmp_path)
+    rc = main(["read", str(f), "-p", str(spec), "--no-color",
+               "--page-size", "2", "--page", "2"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "第 2/3 页 · 记录 3-4/5" in out
+    # 只渲染第 2 页：首/末页记录不出现
+    assert "2026-01-03" in out and "2026-01-04" in out
+    assert "2026-01-01" not in out and "2026-01-05" not in out
+
+
+def test_table_page_sequential_when_piped(tmp_path, capsys):
+    spec, f = write_rows(tmp_path)
+    rc = main(["read", str(f), "-p", str(spec), "--no-color", "--page-size", "2"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    # 非交互输出保持完整，按页分表并标注页码
+    assert "第 1/3 页" in out and "第 3/3 页" in out
+    for day in range(1, 6):
+        assert f"2026-01-0{day}" in out
+
+
+def test_table_page_size_zero_disables(tmp_path, capsys):
+    spec, f = write_rows(tmp_path)
+    rc = main(["read", str(f), "-p", str(spec), "--no-color", "--page-size", "0"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "第 1/3 页" not in out
+
+
+def test_table_page_requires_page_size(tmp_path, capsys):
+    spec, f = write_rows(tmp_path)
+    rc = main(["read", str(f), "-p", str(spec), "--no-color", "--page", "2"])
+    out = capsys.readouterr()
+    assert rc == 1 and "需配合 --page-size" in out.err
+
+
+def test_table_page_out_of_range(tmp_path, capsys):
+    spec, f = write_rows(tmp_path)
+    rc = main(["read", str(f), "-p", str(spec), "--no-color",
+               "--page-size", "2", "--page", "9"])
+    out = capsys.readouterr()
+    assert rc == 1 and "共 3 页" in out.err
+
+
 # ---------- sv init 索引缓存 / 自动匹配端到端 ----------
 
 

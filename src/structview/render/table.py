@@ -4,9 +4,16 @@
 续段标题注明字段范围，# 记录序号在各段重复，表明各段属于同一文件行的同一记录。
 上限缺省按终端宽度自动估算（列名/值的显示宽度 + 内边距 + 分隔线），也可用
 --per-line 固定指定，0 = 不分段。
+
+记录数超过一页时按页渲染：终端交互下缺省按窗口高度自动分页（只渲染当前页，
+避免一次渲染上万行既慢又刷屏），空格/回车下一页、b 上一页、q 退出；管道输出
+缺省不分页，保持完整结果。--page-size N 固定每页记录数（0 = 不分页），
+--page K 只输出第 K 页。
 """
 
 from __future__ import annotations
+
+from contextlib import nullcontext
 
 from rich import box
 from rich.cells import cell_len
@@ -16,6 +23,7 @@ from rich.text import Text
 
 from .. import models
 from . import type_style
+from .pager import KeyReader
 
 _RIGHT_TYPES = {"int", "dec"}
 
@@ -45,27 +53,110 @@ def _auto_per_line(console: Console, res: models.ParseResult, raw_mode: bool) ->
     return max(count, 1)
 
 
+def _auto_page_size(console: Console, segments: int) -> int:
+    """按终端高度估算每页记录数：扣除文件头、页眉、表头与翻页提示所占行数。"""
+    avail = max(console.height - 7, 4)
+    # 字段分段时每条记录占 segments 行，各段还有自己的表头
+    return max(avail // max(segments, 1) - 1, 1)
+
+
 def show_table(console: Console, res: models.ParseResult, raw_mode: bool = False,
-               per_line: int | None = None) -> None:
+               per_line: int | None = None, page_size: int | None = None,
+               page: int | None = None) -> None:
     if not res.records:
         console.print(Text("（无记录）", style="dim"))
         return
     first = res.records[0]
     n = len(first.fields)
-    if per_line is not None and per_line <= 0:
-        _show_block(console, res, raw_mode, first, 0, n)
+    limit = 0
+    if per_line is None or per_line > 0:
+        limit = per_line or _auto_per_line(console, res, raw_mode)
+    segments = 1 if limit <= 0 else max(1, (n + limit - 1) // limit)
+
+    if page_size is None:
+        # 交互终端按窗口高度自动分页；管道/重定向保持完整输出
+        page_size = _auto_page_size(console, segments) if console.is_terminal else 0
+    if page_size <= 0:
+        _show_segments(console, res.records, raw_mode, first, limit)
         return
-    limit = per_line if per_line else _auto_per_line(console, res, raw_mode)
+
+    total = len(res.records)
+    pages = (total + page_size - 1) // page_size
+    if page is not None:
+        _show_page(console, res, raw_mode, first, limit,
+                   min(max(page, 1), pages) - 1, page_size, pages)
+        return
+
+    p = 0
+    # cbreak 覆盖整个翻页会话：翻页期间渲染下一页时的按键不会因行缓冲丢失
+    keys_ctx = KeyReader() if console.is_terminal else nullcontext(None)
+    with keys_ctx as keys:
+        while True:
+            _show_page(console, res, raw_mode, first, limit, p, page_size, pages)
+            if p >= pages - 1:
+                break
+            if keys is None:
+                p += 1
+                continue
+            step = _ask_next(console, keys, p)
+            if step is None:
+                return
+            p += step
+
+
+def _show_page(console: Console, res: models.ParseResult, raw_mode: bool,
+               first: models.Record, limit: int, p: int, page_size: int,
+               pages: int) -> None:
+    total = len(res.records)
+    lo = p * page_size
+    hi = min(lo + page_size, total)
+    if pages > 1:
+        console.print(Text(f"── 第 {p + 1}/{pages} 页 · 记录 {lo + 1}-{hi}/{total}",
+                           style="cyan"))
+    _show_segments(console, res.records[lo:hi], raw_mode, first, limit)
+
+
+def _ask_next(console: Console, keys: KeyReader, p: int) -> int | None:
+    """读翻页键：返回翻页偏移（1/-1），q 或不可交互时返回 None。"""
+    label = "  空格/回车 下一页"
+    if p:
+        label += " · b 上一页"
+    label += " · q 退出"
+    while True:
+        console.print(Text(label, style="dim"), end="")
+        console.file.flush()
+        try:
+            key = keys.read()
+        except KeyboardInterrupt:  # Ctrl-C：结束分页，后续警告/文件尾仍会输出
+            key = "q"
+        console.print()
+        if key in ("q", "Q", "\x04", ""):
+            return None
+        if key in ("b", "B", "k"):
+            if p:
+                return -1
+            continue
+        if key in (" ", "\r", "\n", "j", "J"):
+            return 1
+        # 其它键（方向键转义序列等）忽略，继续等待
+
+
+def _show_segments(console: Console, records: list[models.Record], raw_mode: bool,
+                   first: models.Record, limit: int) -> None:
+    n = len(first.fields)
+    if limit <= 0:
+        _show_block(console, records, raw_mode, first, 0, n)
+        return
     for s in range(0, n, limit):
         e = min(s + limit, n)
         if s:
             console.print()
             console.print(Text(f"── 接上 · 字段 {s + 1}-{e}/{n}（# 同上，同一批记录）",
                                style="cyan"))
-        _show_block(console, res, raw_mode, first, s, e)
+        _show_block(console, records, raw_mode, first, s, e)
 
 
-def _show_block(console: Console, res: models.ParseResult, raw_mode: bool,
+def _show_block(console: Console, records: list[models.Record], raw_mode: bool,
                 first: models.Record, s: int, e: int) -> None:
     t = RichTable(box=box.MINIMAL_HEAVY_HEAD, header_style="bold cyan",
                   padding=(0, 1))
@@ -73,7 +164,7 @@ def _show_block(console: Console, res: models.ParseResult, raw_mode: bool,
     for f in first.fields[s:e]:
         justify = "right" if (not raw_mode and f.type in _RIGHT_TYPES) else "left"
         t.add_column(f.name, justify=justify)
-    for r in res.records:
+    for r in records:
         if s >= len(r.fields):
             continue
         row_style = "yellow" if r.warning else None

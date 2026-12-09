@@ -20,6 +20,8 @@ sv read <file>                # 主力：自动识别协议+编码并美化打�
   -e, --encoding gbk|utf-8|gb18030|auto    # 强制编码，覆盖 spec 声明
   -t, --view table|detail|hex # 输出形态，默认 table；detail 看解析值/类型/字节偏移对照
   --per-line N                # table 每行字段数：缺省按终端宽度自动估算；0=不分段；N=固定每段 N 个
+  --page-size N               # table 每页记录数：终端交互缺省按窗口高度自动分页；0=不分页；管道缺省不分页
+  --page K                    # 只输出第 K 页（从 1 开始，需配合 --page-size）
   --raw                       # 不做类型格式化，显示原始值
   --no-color                  # 强制无色输出（也可用 NO_COLOR/FORCE_COLOR 环境变量控制）
   -r, --records 1-5           # 只看指定记录
@@ -209,6 +211,7 @@ sv spec infer T1.111.2020.csv > specs/t1-111-draft.yaml
 |---|---|
 | 文件名与 spec 的 match 冲突 | `sv read f -p 正确的spec.yaml` |
 | 字段太多表格被挤压看不清 | 缺省按终端宽度自动估算每行字段数并分段，续段标题「接上 · 字段 11-20/24（# 同上）」表明仍属同一批记录；`--per-line N` 固定每段字段数，`--per-line 0` 恢复单表 |
+| 记录太多，一次刷屏且渲染慢 | 终端交互缺省按窗口高度自动分页（只渲染当前页，空格/回车下一页、`b` 上一页、`q` 退出）；`--page-size N` 固定每页条数，`--page-size 0` 关闭自动分页，`--page K` 直接取第 K 页（管道默认不分页，输出完整结果） |
 | spec 声明的编码不对/想试其它编码 | `-e gbk` / `-e utf-8` / `-e auto` |
 | 没写 spec，只想快速看分隔符文件 | `sv read f -f delimited -d '|'` |
 | 怀疑识别结果 | 先 `sv detect f` 看诊断 |
@@ -221,4 +224,4 @@ sv spec infer T1.111.2020.csv > specs/t1-111-draft.yaml
 - 头/体/尾按位置定位（首行/末行各一行，sidecar spec），不支持多段头或每行类型码分派
 - `key_field`/`layouts`（多记录类型分叉）为预留功能，声明了会告警并按主布局解析
 - 定长 binary 模式（无换行、按记录长切）、gRPC/RPC（protobuf 动态解码）、DCC 均为二期预留
-- 单文件设计目标 ≤1000 行记录
+- 单文件一次性载入内存；table 视图已按页渲染，超大文件仍建议用 `-r/--records` 或 `--page-size`+`--page` 缩小范围

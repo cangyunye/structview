@@ -102,7 +102,8 @@ def print_warnings(console: Console, warnings: list[str]) -> None:
 def show(res: models.ParseResult, filename: str, view: str = "table",
          data: bytes | None = None, extra_lines: list[str] | None = None,
          no_color: bool = False, raw_mode: bool = False,
-         per_line: int | None = None) -> None:
+         per_line: int | None = None, page_size: int | None = None,
+         page: int | None = None) -> None:
     console = make_console(no_color)
     print_header(console, filename, res)
     print_notes(console, extra_lines or [])
@@ -121,7 +122,7 @@ def show(res: models.ParseResult, filename: str, view: str = "table",
         show_detail(console, res, raw_mode)
     else:
         from .table import show_table
-        show_table(console, res, raw_mode, per_line)
+        show_table(console, res, raw_mode, per_line, page_size, page)
 
     if res.trailer:
         print_section(console, res.trailer)

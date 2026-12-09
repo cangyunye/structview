@@ -38,6 +38,7 @@ go install github.com/cangyunye/structview-go/cmd/sv@latest
 sv read samples/data/T1.111.2020.csv        # 按 specs/*.yaml 的 match 自动匹配
 sv read samples/data/T2.333.2026.csv        # 头/体/尾文件：同名 .head/.tail sidecar spec
 sv read samples/data/prod.222.2026.txt -t detail   # 定长详情视图（原始值/类型/偏移/解析值对照）
+sv read big.csv --page 3 --page-size 500    # 只看第 3 页（脚本/管道取页）；终端交互下缺省按窗口高度分页
 cat resp.json | sv read -                   # stdin
 sv detect unknown.dat                       # 识别诊断
 sv gen --spec specs/prod-222.yaml --count 5 --seed 42 --out /tmp/t.txt   # 反向造数据
@@ -56,7 +57,7 @@ sv spec infer unknown.dat                   # 从数据反推草稿 spec
 
 第 3 步走磁盘索引缓存 `.structview/spec_index.json`：缓存各 spec 的 match 模式，spec 文件集合/mtime/size 任一变化自动重建，命中前不再逐个解析全部 spec（协议到 500+ 时 `sv read` 启动从数百毫秒降到毫秒级）。`sv init` 预构建索引并输出摘要——有效/无效 spec 清单、未声明 match 的 spec、match 模式冲突警告（`--force` 跳过新鲜度检查强制重建）。索引是缓存文件，可随时删除，建议加入 `.gitignore`。
 
-编码：spec 声明（`encoding: gbk` 等）优先，CLI `-e` 可强制覆盖；auto 链为 BOM → utf-8 → gb18030 → latin-1。行尾自动识别 DOS(CRLF)/Unix(LF)/Mac(CR)/混用：`read` 头部标注、`detect` 详报，混用告警；行尾不计入字段字节（UTF-16/32 的多字节行尾按编码切分，不产生"尾料"）。宽表按终端宽度自动估算每行字段数并分段打印（`--per-line N` 固定、`0` 不分段），续段标题标明字段范围与记录对应关系。
+编码：spec 声明（`encoding: gbk` 等）优先，CLI `-e` 可强制覆盖；auto 链为 BOM → utf-8 → gb18030 → latin-1。行尾自动识别 DOS(CRLF)/Unix(LF)/Mac(CR)/混用：`read` 头部标注、`detect` 详报，混用告警；行尾不计入字段字节（UTF-16/32 的多字节行尾按编码切分，不产生"尾料"）。宽表按终端宽度自动估算每行字段数并分段打印（`--per-line N` 固定、`0` 不分段），续段标题标明字段范围与记录对应关系。记录多时 table 视图按页渲染：终端交互缺省按窗口高度自动分页，只渲染当前页（上万行也能秒开），空格/回车下一页、`b` 上一页、`q` 退出；`--page-size N` 固定每页记录数（`0` 不分页），`--page K` 只输出第 K 页（适合脚本/管道取页）。管道与重定向缺省不分页，仍输出完整结果。
 
 定长协议若尾部可选字段允许整段缺失（如 5G 话单末尾的会话标识），在 spec 里加 `allow_short: true`：缺失字段按"未提供"展示（table `—`、detail `— 未提供`），不再逐字段告警；`record_len` 与字段 `len` 仍按完整协议写，中途截断和尾料仍会告警。
 
